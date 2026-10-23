@@ -53,8 +53,8 @@ extern "system" {
         dwLength: SizeT,
     ) -> SizeT;
     fn FlushInstructionCache(hProcess: HANDLE, lpBaseAddress: *const c_void, dwSize: SizeT) -> BOOL;
-    fn CreateFileA(
-        lpFileName: *const u8,
+    fn CreateFileW(
+        lpFileName: *const u16,
         dwDesiredAccess: DWORD,
         dwShareMode: DWORD,
         lpSecurityAttributes: *mut c_void,
@@ -70,6 +70,7 @@ extern "system" {
         lpOverlapped: *mut c_void,
     ) -> BOOL;
     fn CloseHandle(hObject: HANDLE) -> BOOL;
+    fn OutputDebugStringA(lpOutputString: *const u8);
 }
 
 struct Logger {
@@ -77,19 +78,18 @@ struct Logger {
 }
 
 impl Logger {
-    fn open() -> Self {
+    fn try_create(path: &std::path::Path) -> HANDLE {
         const GENERIC_WRITE: DWORD = 0x40000000;
         const CREATE_ALWAYS: DWORD = 2;
         const FILE_ATTRIBUTE_NORMAL: DWORD = 0x80;
-        let bin_dir = config::get_bin_directory();
-        let log_path = bin_dir.join("farcryp_universal.log");
-        let path_str = log_path.to_str().unwrap_or("farcryp_universal.log");
-        let mut path_bytes = path_str.as_bytes().to_vec();
-        path_bytes.push(0);
 
-        let handle = unsafe {
-            CreateFileA(
-                path_bytes.as_ptr(),
+        use std::os::windows::ffi::OsStrExt;
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        wide.push(0);
+
+        unsafe {
+            CreateFileW(
+                wide.as_ptr(),
                 GENERIC_WRITE,
                 1, // FILE_SHARE_READ
                 core::ptr::null_mut(),
@@ -97,11 +97,42 @@ impl Logger {
                 FILE_ATTRIBUTE_NORMAL,
                 core::ptr::null_mut(),
             )
-        };
+        }
+    }
+
+    fn open() -> Self {
+        let bin_dir = config::get_bin_directory();
+        let log_path = bin_dir.join("farcryp_universal.log");
+        let mut handle = Self::try_create(&log_path);
+
+        // Fallback 1: If access denied (e.g. C:\Program Files (x86)), try Documents\My Games\Far Cry Primal
+        if handle as isize == -1 || handle.is_null() {
+            if let Some(user_profile) = std::env::var_os("USERPROFILE") {
+                let doc_log = std::path::PathBuf::from(user_profile)
+                    .join("Documents")
+                    .join("My Games")
+                    .join("Far Cry Primal")
+                    .join("farcryp_universal.log");
+                handle = Self::try_create(&doc_log);
+            }
+        }
+
+        // Fallback 2: Try %TEMP%
+        if handle as isize == -1 || handle.is_null() {
+            let temp_log = std::env::temp_dir().join("farcryp_universal.log");
+            handle = Self::try_create(&temp_log);
+        }
+
         Logger { handle }
     }
 
     fn write(&self, msg: &str) {
+        let mut null_term = msg.as_bytes().to_vec();
+        null_term.push(0);
+        unsafe {
+            OutputDebugStringA(null_term.as_ptr());
+        }
+
         if self.handle as isize == -1 || self.handle.is_null() {
             return;
         }
@@ -119,7 +150,18 @@ impl Logger {
 
     fn writeln(&self, msg: &str) {
         self.write(msg);
-        self.write("\r\n");
+        if self.handle as isize != -1 && !self.handle.is_null() {
+            let mut written: DWORD = 0;
+            unsafe {
+                WriteFile(
+                    self.handle,
+                    b"\r\n".as_ptr(),
+                    2,
+                    &mut written,
+                    core::ptr::null_mut(),
+                );
+            }
+        }
     }
 
     fn close(self) {
@@ -155,7 +197,7 @@ unsafe fn scan_pattern(base: *const u8, size: usize, pattern: &[u8]) -> Option<*
         return None;
     }
     let max = size - pattern.len();
-    for i in 0..max {
+    for i in 0..=max {
         let p = base.add(i);
         let mut match_found = true;
         for j in 0..pattern.len() {
@@ -200,12 +242,20 @@ unsafe fn scan_process_memory(pattern: &[u8]) -> Option<*mut u8> {
             continue;
         }
 
+        // Avoid STATUS_GUARD_PAGE_VIOLATION and access violations
+        let is_guarded = (mbi.protect & 0x100) != 0; // PAGE_GUARD
+        let is_noaccess = (mbi.protect & 0x01) != 0; // PAGE_NOACCESS
+        if is_guarded || is_noaccess {
+            addr = (mbi.base_address as usize) + mbi.region_size;
+            continue;
+        }
+
         let readable = (mbi.protect & 0x02 != 0) // PAGE_READONLY
             || (mbi.protect & 0x04 != 0) // PAGE_READWRITE
             || (mbi.protect & 0x20 != 0) // PAGE_EXECUTE_READ
             || (mbi.protect & 0x40 != 0); // PAGE_EXECUTE_READWRITE
 
-        if mbi.state == MEM_COMMIT && readable && (mbi.protect & 0x01 == 0) {
+        if mbi.state == MEM_COMMIT && readable {
             if let Some(p) = scan_pattern(mbi.base_address as *const u8, mbi.region_size, pattern) {
                 return Some(p);
             }
@@ -219,7 +269,7 @@ unsafe fn scan_process_memory(pattern: &[u8]) -> Option<*mut u8> {
 unsafe extern "system" fn worker_thread(_param: LPVOID) -> DWORD {
     let logger = Logger::open();
     logger.writeln("==================================================");
-    logger.writeln("Far Cry Primal Universal Mod - v1.0.0");
+    logger.writeln("Far Cry Primal Universal Mod - v1.0.1");
     logger.writeln("Crash-Proof Survivor Minimap Restoration Engine");
     logger.writeln("==================================================");
 
@@ -244,7 +294,7 @@ unsafe extern "system" fn worker_thread(_param: LPVOID) -> DWORD {
     let sig_initial_screens = [0x0F, 0xB6, 0x81, 0xA1, 0x00, 0x00, 0x00, 0xC3];
 
     let mut attempts = 0;
-    let max_attempts = 120; // 60 seconds
+    let max_attempts = 360; // 180 seconds (3 minutes) for slower machines/HDDs
 
     loop {
         attempts += 1;
@@ -328,7 +378,7 @@ unsafe extern "system" fn worker_thread(_param: LPVOID) -> DWORD {
 
 #[no_mangle]
 #[allow(non_snake_case)]
-pub unsafe extern "system" fn DllMain(
+unsafe extern "system" fn DllMain(
     hinst: HINSTANCE,
     reason: DWORD,
     _reserved: LPVOID,

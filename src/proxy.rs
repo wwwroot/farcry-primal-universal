@@ -5,8 +5,8 @@ type HMODULE = *mut c_void;
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn GetSystemDirectoryA(lpBuffer: *mut u8, uSize: u32) -> u32;
-    fn LoadLibraryA(lpLibFileName: *const u8) -> HMODULE;
+    fn GetSystemDirectoryW(lpBuffer: *mut u16, uSize: u32) -> u32;
+    fn LoadLibraryW(lpLibFileName: *const u16) -> HMODULE;
     fn GetProcAddress(hModule: HMODULE, lpProcName: *const u8) -> FARPROC;
 }
 
@@ -31,16 +31,19 @@ static mut FN_VERQUERYVALUEA: FARPROC = 0;
 static mut FN_VERQUERYVALUEW: FARPROC = 0;
 
 pub unsafe fn init_proxy() {
-    let mut sys_dir = [0u8; 260];
-    let len = GetSystemDirectoryA(sys_dir.as_mut_ptr(), sys_dir.len() as u32) as usize;
+    let mut sys_dir = [0u16; 320];
+    let len = GetSystemDirectoryW(sys_dir.as_mut_ptr(), sys_dir.len() as u32) as usize;
     if len == 0 || len + 13 >= sys_dir.len() {
         return;
     }
 
-    let suffix = b"\\version.dll\0";
+    let suffix: [u16; 13] = [
+        '\\' as u16, 'v' as u16, 'e' as u16, 'r' as u16, 's' as u16, 'i' as u16, 'o' as u16,
+        'n' as u16, '.' as u16, 'd' as u16, 'l' as u16, 'l' as u16, 0,
+    ];
     core::ptr::copy_nonoverlapping(suffix.as_ptr(), sys_dir.as_mut_ptr().add(len), suffix.len());
 
-    REAL_DLL = LoadLibraryA(sys_dir.as_ptr());
+    REAL_DLL = LoadLibraryW(sys_dir.as_ptr());
     if REAL_DLL.is_null() {
         return;
     }

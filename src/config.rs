@@ -22,24 +22,9 @@ impl Default for ModConfig {
 }
 
 pub fn get_bin_directory() -> PathBuf {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetModuleFileNameA(
-            hModule: *mut core::ffi::c_void,
-            lpFilename: *mut u8,
-            nSize: u32,
-        ) -> u32;
-    }
-
-    let mut buf = [0u8; 1024];
-    let len = unsafe { GetModuleFileNameA(core::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) };
-    if len > 0 {
-        if let Ok(path_str) = core::str::from_utf8(&buf[..len as usize]) {
-            let path = PathBuf::from(path_str);
-            if let Some(parent) = path.parent() {
-                return parent.to_path_buf();
-            }
-        }
+    if let Ok(mut exe) = std::env::current_exe() {
+        exe.pop();
+        return exe;
     }
     PathBuf::from(".")
 }
